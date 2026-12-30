@@ -1,0 +1,72 @@
+name: pgtap-execute
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Originating private WibbleWorks/LMS candidate workflow run ID
+        required: true
+        type: string
+      candidate_sha:
+        description: Clean candidate commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pgtap-execute-${{ inputs.candidate_sha }}
+  cancel-in-progress: false
+jobs:
+  pgtap-execute:
+    environment: hosted-pgtap
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require approved environment secrets
+        env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+        run: |
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN STAGING_SUPABASE_DB_URL; do
+            if [ -z "${!name}" ]; then echo "missing required protected secret: $name" >&2; exit 1; fi
+          done
+      - name: Checkout private candidate tooling (ephemeral)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - name: Setup pinned Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Install tooling dependencies (no build)
+        run: npm ci --prefix private-tooling/packages/course-ui
+      - name: Download release artifact and provenance
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: release-dist
+          path: ci-evidence/release-dist
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Download provenance
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: provenance
+          path: private-tooling/packages/course-ui/provenance
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Resolve pgTAP approval manifest
+        run: |
+          node private-tooling/packages/course-ui/scripts/run-final-checks.mjs --plan private-tooling/packages/course-ui/tests/final-test-plan.json --suite pgtap-resolve --resolve-only > ci-evidence/pgtap-approval-manifest.json
+      - name: Execute approved hosted pgTAP
+        env:
+          STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+        run: |
+          node private-tooling/packages/course-ui/scripts/run-final-checks.mjs --plan private-tooling/packages/course-ui/tests/final-test-plan.json --suite pgtap-execute --approved-manifest ci-evidence/pgtap-approval-manifest.json

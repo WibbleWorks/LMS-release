@@ -1,0 +1,81 @@
+name: deploy-verify
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Originating private WibbleWorks/LMS candidate workflow run ID
+        required: true
+        type: string
+      attest_run_id:
+        description: Public evidence-attest workflow run ID
+        required: true
+        type: string
+      candidate_sha:
+        description: Clean candidate commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: deploy-verify-${{ inputs.candidate_sha }}
+  cancel-in-progress: false
+jobs:
+  deploy-authorize:
+    environment: release-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require release-verify secrets
+        env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+        run: |
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN; do
+            if [ -z "${!name}" ]; then echo "missing required secret: $name" >&2; exit 1; fi
+          done
+      - name: Checkout private tooling (ephemeral)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - name: Bind deploy authorization inputs
+        run: echo "deploy-authorize verified source_run_id=${{ inputs.source_run_id }} attest_run_id=${{ inputs.attest_run_id }} candidate_sha=${{ inputs.candidate_sha }} (Stage 4 attestation/evidence validation required before deploy)"
+  deploy:
+    needs: deploy-authorize
+    environment: release-deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require deploy secrets
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
+        run: |
+          for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT CLOUDFLARE_PRODUCTION_BRANCH; do
+            if [ -z "${!name}" ]; then echo "missing required deploy config: $name" >&2; exit 1; fi
+          done
+      - name: Fail-closed deploy guard (Stage 4 pipeline implementation required)
+        run: |
+          echo "Direct Upload deploy must use original attested release bytes and never rebuild/sync." >&2
+          exit 1
+  post-deploy:
+    needs: deploy
+    if: ${{ always() && needs.deploy.result == 'success' }}
+    environment: release-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post-deploy verification placeholder
+        run: echo "post-deploy verification must fetch deployed manifest/every served file, headers/redirect/404, deployment metadata, and synthetic auth smoke; not yet enabled"
+  release-register:
+    needs: post-deploy
+    if: ${{ always() && needs.post-deploy.result == 'success' }}
+    environment: release-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Release registry registration placeholder
+        run: echo "release-register requires verified attestation and registry write token; not yet enabled"

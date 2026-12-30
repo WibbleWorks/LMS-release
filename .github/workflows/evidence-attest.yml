@@ -1,0 +1,61 @@
+name: evidence-attest
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Originating private WibbleWorks/LMS candidate workflow run ID
+        required: true
+        type: string
+      pgtap_run_id:
+        description: Public pgtap-execute workflow run ID
+        required: true
+        type: string
+      candidate_sha:
+        description: Clean candidate commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: evidence-attest-${{ inputs.candidate_sha }}
+  cancel-in-progress: false
+jobs:
+  evidence-attest:
+    environment: manual-accessibility
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require approved environment secrets
+        env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+        run: |
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN; do
+            if [ -z "${!name}" ]; then echo "missing required protected secret: $name" >&2; exit 1; fi
+          done
+      - name: Checkout private candidate tooling (ephemeral)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - name: Setup pinned Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Install tooling dependencies (no build)
+        run: npm ci --prefix private-tooling/packages/course-ui
+      - name: Record attestation inputs (fail-closed placeholder for Stage 3 pipeline)
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          PGTAP_RUN_ID: ${{ inputs.pgtap_run_id }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          test -n "$SOURCE_RUN_ID" && test -n "$PGTAP_RUN_ID" && test -n "$CANDIDATE_SHA"
+          echo "Attestation inputs bound to source_run_id=$SOURCE_RUN_ID pgtap_run_id=$PGTAP_RUN_ID candidate_sha=$CANDIDATE_SHA"
+          echo "Stage 3 requires downloaded verified release/provenance/automated/manual accessibility evidence before writing final-attestation to private registry." >&2
+          exit 1

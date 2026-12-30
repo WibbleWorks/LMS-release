@@ -1,0 +1,38 @@
+name: rollback
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Candidate SHA / failed run to roll back
+        required: true
+        type: string
+      failed_run_id:
+        description: Failed or cancelled workflow run ID
+        required: false
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rollback-${{ inputs.candidate_sha }}
+  cancel-in-progress: false
+jobs:
+  rollback:
+    environment: release-rollback
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require rollback secrets
+        env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
+        run: |
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN; do
+            if [ -z "${!name}" ]; then echo "missing required rollback secret: $name" >&2; exit 1; fi
+          done
+      - name: Rollback guard (Stage 4 rollback implementation required)
+        run: |
+          echo "Rollback requires durable deploy-attempt marker or Cloudflare production deployment, registered attested bytes, verification, and sanitized report." >&2
+          exit 1
