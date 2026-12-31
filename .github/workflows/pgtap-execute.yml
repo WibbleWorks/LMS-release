@@ -64,9 +64,18 @@ jobs:
           github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
       - name: Resolve pgTAP approval manifest
         run: |
+          mkdir -p ci-evidence
           node private-tooling/packages/course-ui/scripts/run-final-checks.mjs --plan private-tooling/packages/course-ui/tests/final-test-plan.json --suite pgtap-resolve --resolve-only > ci-evidence/pgtap-approval-manifest.json
-      - name: Execute approved hosted pgTAP
+      - name: Execute approved hosted pgTAP (single approved execution)
         env:
           STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+          EVIDENCE_OUTPUT: ci-evidence/ev-pgtap.json
         run: |
           node private-tooling/packages/course-ui/scripts/run-final-checks.mjs --plan private-tooling/packages/course-ui/tests/final-test-plan.json --suite pgtap-execute --approved-manifest ci-evidence/pgtap-approval-manifest.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ev-pgtap
+          path: |
+            ci-evidence/pgtap-approval-manifest.json
+            ci-evidence/ev-pgtap.json
+          if-no-files-found: error

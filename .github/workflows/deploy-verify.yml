@@ -34,16 +34,31 @@ jobs:
           for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN; do
             if [ -z "${!name}" ]; then echo "missing required secret: $name" >&2; exit 1; fi
           done
-      - name: Checkout private tooling (ephemeral)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: WibbleWorks/LMS
           ref: ${{ inputs.candidate_sha }}
           token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
           persist-credentials: false
           path: private-tooling
-      - name: Bind deploy authorization inputs
-        run: echo "deploy-authorize verified source_run_id=${{ inputs.source_run_id }} attest_run_id=${{ inputs.attest_run_id }} candidate_sha=${{ inputs.candidate_sha }} (Stage 4 attestation/evidence validation required before deploy)"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - run: npm ci --prefix private-tooling/packages/course-ui
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: release-dist
+          path: private-tooling/packages/course-ui/dist
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Verify and write deploy-authorization to private registry
+        env:
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+        run: |
+          node private-tooling/scripts/release-control.mjs deploy-authorize --candidate-sha "${{ inputs.candidate_sha }}" --source-run-id "${{ inputs.source_run_id }}" --attest-run-id "${{ inputs.attest_run_id }}" --release-dir packages/course-ui/dist
   deploy:
     needs: deploy-authorize
     environment: release-deploy
@@ -55,27 +70,84 @@ jobs:
           CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
           CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
           CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
         run: |
-          for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT CLOUDFLARE_PRODUCTION_BRANCH; do
+          for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT CLOUDFLARE_PRODUCTION_BRANCH PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN; do
             if [ -z "${!name}" ]; then echo "missing required deploy config: $name" >&2; exit 1; fi
           done
-      - name: Fail-closed deploy guard (Stage 4 pipeline implementation required)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: release-dist
+          path: private-tooling/packages/course-ui/dist
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Deploy original release bytes via pinned Wrangler
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         run: |
-          echo "Direct Upload deploy must use original attested release bytes and never rebuild/sync." >&2
-          exit 1
+          node private-tooling/scripts/release-control.mjs deploy --candidate-sha "$CANDIDATE_SHA" --release-dir packages/course-ui/dist
   post-deploy:
     needs: deploy
-    if: ${{ always() && needs.deploy.result == 'success' }}
     environment: release-verify
     runs-on: ubuntu-latest
     steps:
-      - name: Post-deploy verification placeholder
-        run: echo "post-deploy verification must fetch deployed manifest/every served file, headers/redirect/404, deployment metadata, and synthetic auth smoke; not yet enabled"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify deployed manifest, files, headers, redirects and 404 policy
+        env:
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          DEPLOY_ORIGIN: ${{ vars.STAGING_CONNECT_ORIGIN }}
+        run: |
+          node private-tooling/scripts/release-control.mjs post-deploy --candidate-sha "${{ inputs.candidate_sha }}"
   release-register:
     needs: post-deploy
-    if: ${{ always() && needs.post-deploy.result == 'success' }}
     environment: release-verify
     runs-on: ubuntu-latest
     steps:
-      - name: Release registry registration placeholder
-        run: echo "release-register requires verified attestation and registry write token; not yet enabled"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Register attested release in private registry
+        env:
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+        run: |
+          node private-tooling/scripts/release-control.mjs register --candidate-sha "${{ inputs.candidate_sha }}"
