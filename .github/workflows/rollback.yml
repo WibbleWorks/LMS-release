@@ -3,25 +3,25 @@ on:
   workflow_dispatch:
     inputs:
       candidate_sha:
-        description: Candidate SHA / failed run to roll back
+        description: Candidate SHA / failed deployment to roll back
         required: true
         type: string
       failed_run_id:
-        description: Failed or cancelled workflow run ID
+        description: Failed or cancelled deploy-verify workflow run ID (optional)
         required: false
         type: string
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: rollback-${{ inputs.candidate_sha }}
+  group: release-${{ inputs.candidate_sha }}
   cancel-in-progress: false
 jobs:
   rollback:
     environment: release-rollback
     runs-on: ubuntu-latest
     steps:
-      - name: Require rollback secrets
+      - name: Require release-rollback secrets and variables
         env:
           PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
           REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
@@ -29,9 +29,11 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
           CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
+          DEPLOYED_ORIGIN: ${{ vars.DEPLOYED_ORIGIN }}
         run: |
-          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT; do
-            if [ -z "${!name}" ]; then echo "missing required rollback secret: $name" >&2; exit 1; fi
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT CLOUDFLARE_PRODUCTION_BRANCH DEPLOYED_ORIGIN; do
+            if [ -z "${!name}" ]; then echo "missing required rollback config: $name" >&2; exit 1; fi
           done
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -44,12 +46,19 @@ jobs:
         with:
           node-version: 26.15.1
           package-manager-cache: false
-      - name: Execute verified rollback and write report to private registry
+      - run: npm ci --prefix private-tooling/packages/course-ui
+      - name: Check durable marker/Cloudflare state, roll back, verify, and record rollback report
         env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
           REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
           REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
           CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
+          DEPLOY_ORIGIN: ${{ vars.DEPLOYED_ORIGIN }}
         run: |
-          node private-tooling/scripts/release-control.mjs rollback --candidate-sha "${{ inputs.candidate_sha }}"
+          ARGS=(--candidate-sha "$CANDIDATE_SHA" --origin "$DEPLOY_ORIGIN")
+          if [ -n "$FAILED_RUN_ID" ]; then ARGS+=(--failed-run-id "$FAILED_RUN_ID"); fi
+          node private-tooling/scripts/release-control.mjs rollback "${ARGS[@]}"

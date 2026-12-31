@@ -3,11 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       source_run_id:
-        description: Originating private WibbleWorks/LMS candidate workflow run ID
+        description: Originating private WibbleWorks/LMS candidate build run ID
         required: true
         type: string
       candidate_sha:
-        description: Clean candidate commit SHA
+        description: Clean candidate commit SHA bound to the originating run
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of the approved pgtap-approval-manifest.json artifact
         required: true
         type: string
 permissions:
@@ -31,6 +35,19 @@ jobs:
           for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN STAGING_SUPABASE_DB_URL; do
             if [ -z "${!name}" ]; then echo "missing required protected secret: $name" >&2; exit 1; fi
           done
+      - name: Resolve originating private candidate run
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          meta=$(gh api "repos/WibbleWorks/LMS/actions/runs/$SOURCE_RUN_ID")
+          head=$(printf '%s' "$meta" | jq -r .head_sha)
+          attempt=$(printf '%s' "$meta" | jq -r .run_attempt)
+          if [ "$head" != "$CANDIDATE_SHA" ]; then echo "source run head SHA does not match candidate SHA" >&2; exit 1; fi
+          echo "head_sha=$head" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=$attempt" >> "$GITHUB_OUTPUT"
       - name: Checkout private candidate tooling (ephemeral)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -46,15 +63,15 @@ jobs:
           package-manager-cache: false
       - name: Install tooling dependencies (no build)
         run: npm ci --prefix private-tooling/packages/course-ui
-      - name: Download release artifact and provenance
+      - name: Download release artifact from originating run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           repository: WibbleWorks/LMS
           run-id: ${{ inputs.source_run_id }}
           name: release-dist
-          path: ci-evidence/release-dist
+          path: private-tooling/packages/course-ui/dist
           github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
-      - name: Download provenance
+      - name: Download provenance from originating run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           repository: WibbleWorks/LMS
@@ -62,20 +79,48 @@ jobs:
           name: provenance
           path: private-tooling/packages/course-ui/provenance
           github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
-      - name: Resolve pgTAP approval manifest
+      - name: Download approved pgTAP manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: pgtap-approval-manifest
+          path: ci-evidence
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Verify approved manifest hash and refuse rerun of recorded success
+        env:
+          GH_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
         run: |
-          mkdir -p ci-evidence
-          node private-tooling/packages/course-ui/scripts/run-final-checks.mjs --plan private-tooling/packages/course-ui/tests/final-test-plan.json --suite pgtap-resolve --resolve-only > ci-evidence/pgtap-approval-manifest.json
+          if ! printf '%s' "$MANIFEST_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then echo "manifest_sha256 must be 64 lowercase hex" >&2; exit 1; fi
+          actual=$(sha256sum ci-evidence/pgtap-approval-manifest.json | cut -d' ' -f1)
+          if [ "$actual" != "$MANIFEST_SHA256" ]; then echo "approved manifest hash mismatch" >&2; exit 1; fi
+          if [ -f ci-evidence/pgtap-approval-manifest.sha256 ]; then
+            recorded=$(tr -d '[:space:]' < ci-evidence/pgtap-approval-manifest.sha256)
+            if [ "$recorded" != "$MANIFEST_SHA256" ]; then echo "recorded manifest hash mismatch" >&2; exit 1; fi
+          fi
+          if gh release view "candidate-${CANDIDATE_SHA}" --repo WibbleWorks/LMS-registry >/dev/null 2>&1; then
+            if gh release download "candidate-${CANDIDATE_SHA}" --repo WibbleWorks/LMS-registry --pattern ev-pgtap.json --dir /tmp/ww-existing-pgtap --clobber >/dev/null 2>&1; then
+              echo "approved hosted pgTAP result already recorded for candidate; refusing rerun" >&2
+              exit 1
+            fi
+          fi
       - name: Execute approved hosted pgTAP (single approved execution)
         env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ steps.source.outputs.run_attempt }}
+          APPROVED_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
           EVIDENCE_OUTPUT: ci-evidence/ev-pgtap.json
+          GITHUB_ENVIRONMENT: hosted-pgtap
         run: |
           node private-tooling/packages/course-ui/scripts/run-final-checks.mjs --plan private-tooling/packages/course-ui/tests/final-test-plan.json --suite pgtap-execute --approved-manifest ci-evidence/pgtap-approval-manifest.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ev-pgtap
-          path: |
-            ci-evidence/pgtap-approval-manifest.json
-            ci-evidence/ev-pgtap.json
-          if-no-files-found: error
+      - name: Store scanned ev-pgtap in private registry
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+        run: |
+          node private-tooling/scripts/release-control.mjs store-evidence --candidate-sha "$CANDIDATE_SHA" --file ci-evidence/ev-pgtap.json --name ev-pgtap.json

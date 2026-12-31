@@ -18,7 +18,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: deploy-verify-${{ inputs.candidate_sha }}
+  group: release-${{ inputs.candidate_sha }}
   cancel-in-progress: false
 jobs:
   deploy-authorize:
@@ -26,6 +26,190 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Require release-verify secrets
+        env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+        run: |
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN; do
+            if [ -z "${!name}" ]; then echo "missing required secret: $name" >&2; exit 1; fi
+          done
+      - name: Resolve originating private candidate run
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          meta=$(gh api "repos/WibbleWorks/LMS/actions/runs/$SOURCE_RUN_ID")
+          head=$(printf '%s' "$meta" | jq -r .head_sha)
+          attempt=$(printf '%s' "$meta" | jq -r .run_attempt)
+          if [ "$head" != "$CANDIDATE_SHA" ]; then echo "source run head SHA does not match candidate SHA" >&2; exit 1; fi
+          echo "head_sha=$head" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=$attempt" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - run: npm ci --prefix private-tooling/packages/course-ui
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: release-dist
+          path: private-tooling/packages/course-ui/dist
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: provenance
+          path: private-tooling/packages/course-ui/provenance
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Verify evidence binding, rescan exact release bytes, and write deploy-authorization
+        env:
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ steps.source.outputs.run_attempt }}
+          ATTEST_RUN_ID: ${{ inputs.attest_run_id }}
+        run: |
+          node private-tooling/scripts/release-control.mjs deploy-authorize --candidate-sha "$CANDIDATE_SHA" --source-run-id "$SOURCE_RUN_ID" --source-run-attempt "$SOURCE_RUN_ATTEMPT" --attest-run-id "$ATTEST_RUN_ID" --release-dir private-tooling/packages/course-ui/dist --provenance private-tooling/packages/course-ui/provenance/release-artifact.json --plan private-tooling/packages/course-ui/tests/final-test-plan.json
+  deploy:
+    needs: deploy-authorize
+    environment: release-deploy
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_attempted: ${{ steps.deploy.outputs.deployment_attempted }}
+    steps:
+      - name: Require release-deploy secrets and variables
+        env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
+        run: |
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT CLOUDFLARE_PRODUCTION_BRANCH; do
+            if [ -z "${!name}" ]; then echo "missing required deploy config: $name" >&2; exit 1; fi
+          done
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - run: npm ci --prefix private-tooling/packages/course-ui
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: release-dist
+          path: private-tooling/packages/course-ui/dist
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: provenance
+          path: private-tooling/packages/course-ui/provenance
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Write durable deploy-attempt marker and deploy original bytes via pinned Wrangler
+        id: deploy
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
+          GITHUB_ENVIRONMENT: release-deploy
+        run: |
+          node private-tooling/scripts/release-control.mjs deploy --candidate-sha "$CANDIDATE_SHA" --source-run-id "$SOURCE_RUN_ID" --release-dir private-tooling/packages/course-ui/dist --provenance private-tooling/packages/course-ui/provenance/release-artifact.json
+  post-deploy:
+    needs: deploy
+    environment: release-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require release-verify post-deploy secrets and variables
+        env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_READ_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_READ_TOKEN }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          DEPLOYED_ORIGIN: ${{ vars.DEPLOYED_ORIGIN }}
+          STAGING_SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          STAGING_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.STAGING_SUPABASE_PUBLISHABLE_KEY }}
+          STAGING_SMOKE_EMAIL: ${{ secrets.STAGING_SMOKE_EMAIL }}
+        run: |
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_READ_TOKEN CLOUDFLARE_PAGES_PROJECT DEPLOYED_ORIGIN STAGING_SUPABASE_URL STAGING_SUPABASE_PUBLISHABLE_KEY STAGING_SMOKE_EMAIL; do
+            if [ -z "${!name}" ]; then echo "missing required post-deploy config: $name" >&2; exit 1; fi
+          done
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: WibbleWorks/LMS
+          ref: ${{ inputs.candidate_sha }}
+          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          persist-credentials: false
+          path: private-tooling
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - run: npm ci --prefix private-tooling/packages/course-ui
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: release-dist
+          path: private-tooling/packages/course-ui/dist
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: provenance
+          path: private-tooling/packages/course-ui/provenance
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Verify deployed manifest, every served file, headers, redirect, 404 policy, metadata, and auth smoke
+        env:
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_READ_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_READ_TOKEN }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          DEPLOY_ORIGIN: ${{ vars.DEPLOYED_ORIGIN }}
+          STAGING_SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          STAGING_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.STAGING_SUPABASE_PUBLISHABLE_KEY }}
+          STAGING_SMOKE_EMAIL: ${{ secrets.STAGING_SMOKE_EMAIL }}
+        run: |
+          node private-tooling/scripts/release-control.mjs post-deploy --candidate-sha "$CANDIDATE_SHA" --release-dir private-tooling/packages/course-ui/dist --origin "$DEPLOY_ORIGIN" --smoke-script private-tooling/packages/course-ui/tests/helpers/staging-auth-smoke.mjs
+  release-register:
+    needs: post-deploy
+    environment: release-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require release-verify registry secrets
         env:
           PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
           REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
@@ -53,29 +237,39 @@ jobs:
           name: release-dist
           path: private-tooling/packages/course-ui/dist
           github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
-      - name: Verify and write deploy-authorization to private registry
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: WibbleWorks/LMS
+          run-id: ${{ inputs.source_run_id }}
+          name: provenance
+          path: private-tooling/packages/course-ui/provenance
+          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+      - name: Store and verify registered release archive and attestation in private registry
         env:
           REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
           REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         run: |
-          node private-tooling/scripts/release-control.mjs deploy-authorize --candidate-sha "${{ inputs.candidate_sha }}" --source-run-id "${{ inputs.source_run_id }}" --attest-run-id "${{ inputs.attest_run_id }}" --release-dir packages/course-ui/dist
-  deploy:
-    needs: deploy-authorize
-    environment: release-deploy
+          node private-tooling/scripts/release-control.mjs register --candidate-sha "$CANDIDATE_SHA" --release-dir private-tooling/packages/course-ui/dist --provenance private-tooling/packages/course-ui/provenance/release-artifact.json
+  rollback:
+    needs: [deploy-authorize, deploy, post-deploy]
+    if: ${{ always() && needs.deploy-authorize.result == 'success' && (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs['post-deploy'].result == 'failure' || needs['post-deploy'].result == 'cancelled') }}
+    environment: release-rollback
     runs-on: ubuntu-latest
     steps:
-      - name: Require deploy secrets
+      - name: Require release-rollback secrets and variables
         env:
+          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
           CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
           CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
-          PRIVATE_LMS_READ_TOKEN: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
-          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
-          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
+          DEPLOYED_ORIGIN: ${{ vars.DEPLOYED_ORIGIN }}
         run: |
-          for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT CLOUDFLARE_PRODUCTION_BRANCH PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN; do
-            if [ -z "${!name}" ]; then echo "missing required deploy config: $name" >&2; exit 1; fi
+          for name in PRIVATE_LMS_READ_TOKEN REGISTRY_READ_TOKEN REGISTRY_WRITE_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_EDIT_TOKEN CLOUDFLARE_PAGES_PROJECT CLOUDFLARE_PRODUCTION_BRANCH DEPLOYED_ORIGIN; do
+            if [ -z "${!name}" ]; then echo "missing required rollback config: $name" >&2; exit 1; fi
           done
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -88,66 +282,17 @@ jobs:
         with:
           node-version: 26.15.1
           package-manager-cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          repository: WibbleWorks/LMS
-          run-id: ${{ inputs.source_run_id }}
-          name: release-dist
-          path: private-tooling/packages/course-ui/dist
-          github-token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
-      - name: Deploy original release bytes via pinned Wrangler
+      - run: npm ci --prefix private-tooling/packages/course-ui
+      - name: Verify durable marker/Cloudflare state, roll back, verify, and record rollback report
         env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          FAILED_RUN_ID: ${{ github.run_id }}
+          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
+          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_PAGES_EDIT_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_EDIT_TOKEN }}
           CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
           CLOUDFLARE_PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH }}
-          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
-          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          DEPLOY_ORIGIN: ${{ vars.DEPLOYED_ORIGIN }}
         run: |
-          node private-tooling/scripts/release-control.mjs deploy --candidate-sha "$CANDIDATE_SHA" --release-dir packages/course-ui/dist
-  post-deploy:
-    needs: deploy
-    environment: release-verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: WibbleWorks/LMS
-          ref: ${{ inputs.candidate_sha }}
-          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
-          persist-credentials: false
-          path: private-tooling
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 26.15.1
-          package-manager-cache: false
-      - name: Verify deployed manifest, files, headers, redirects and 404 policy
-        env:
-          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
-          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
-          DEPLOY_ORIGIN: ${{ vars.STAGING_CONNECT_ORIGIN }}
-        run: |
-          node private-tooling/scripts/release-control.mjs post-deploy --candidate-sha "${{ inputs.candidate_sha }}"
-  release-register:
-    needs: post-deploy
-    environment: release-verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: WibbleWorks/LMS
-          ref: ${{ inputs.candidate_sha }}
-          token: ${{ secrets.PRIVATE_LMS_READ_TOKEN }}
-          persist-credentials: false
-          path: private-tooling
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 26.15.1
-          package-manager-cache: false
-      - name: Register attested release in private registry
-        env:
-          REGISTRY_READ_TOKEN: ${{ secrets.REGISTRY_READ_TOKEN }}
-          REGISTRY_WRITE_TOKEN: ${{ secrets.REGISTRY_WRITE_TOKEN }}
-        run: |
-          node private-tooling/scripts/release-control.mjs register --candidate-sha "${{ inputs.candidate_sha }}"
+          node private-tooling/scripts/release-control.mjs rollback --candidate-sha "$CANDIDATE_SHA" --failed-run-id "$FAILED_RUN_ID" --origin "$DEPLOY_ORIGIN"
