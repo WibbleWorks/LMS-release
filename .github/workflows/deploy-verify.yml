@@ -253,7 +253,7 @@ jobs:
           node private-tooling/scripts/release-control.mjs register --candidate-sha "$CANDIDATE_SHA" --release-dir private-tooling/packages/course-ui/dist --provenance private-tooling/packages/course-ui/provenance/release-artifact.json
   rollback:
     needs: [deploy-authorize, deploy, post-deploy]
-    if: ${{ always() && needs.deploy-authorize.result == 'success' && (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs['post-deploy'].result == 'failure' || needs['post-deploy'].result == 'cancelled') }}
+    if: ${{ always() && needs['deploy-authorize'].result == 'success' && (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs['post-deploy'].result == 'failure' || needs['post-deploy'].result == 'cancelled') }}
     environment: release-rollback
     runs-on: ubuntu-latest
     steps:
